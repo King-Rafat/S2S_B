@@ -1,0 +1,41 @@
+# Core
+torch>=2.1.0
+torchaudio>=2.1.0
+numpy>=1.24.0
+
+# Hugging Face stack. transformers >= 4.50 has Gemma 3 support.
+transformers>=4.50.0
+accelerate>=0.34.0
+peft>=0.13.0
+bitsandbytes>=0.44.0
+datasets>=3.0.0
+
+# Audio
+librosa>=0.10.0
+soundfile>=0.12.0
+pyworld>=0.3.4
+
+# Whisper encoder
+openai-whisper>=20231117
+
+# VITS dependencies
+phonemizer>=3.2.1
+unidecode>=1.3.7
+scipy>=1.11.0
+matplotlib>=3.8.0
+Cython>=3.0.0
+
+# Bangla text processing
+indic-nlp-library>=0.92
+bnlp-toolkit>=4.0.0
+
+# Training utilities
+tensorboard>=2.15.0
+wandb>=0.16.0
+einops>=0.8.0
+omegaconf>=2.3.0
+hydra-core>=1.3.0
+
+# For Q-Former and adapter training
+sentencepiece>=0.2.0
+safetensors>=0.4.0
