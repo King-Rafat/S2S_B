@@ -90,7 +90,11 @@ class ASRAlignmentCollator:
 
     def __call__(self, batch):
         audios = [b["audio_array"] for b in batch]
-        targets = [b["target_text"] for b in batch]
+        # Append <end_of_turn> so the model learns to end its turn cleanly.
+        # The chat-template prefix in SpeechLM already supplies the single <bos>,
+        # so we tokenize with add_special_tokens=False to avoid a stray <bos>
+        # landing in the middle of the sequence.
+        targets = [b["target_text"] + "<end_of_turn>" for b in batch]
 
         feats = self.fx(
             audios, sampling_rate=16000,
@@ -101,7 +105,7 @@ class ASRAlignmentCollator:
         tgt = self.tok(
             targets, padding=True, truncation=True,
             max_length=self.max_target_len, return_tensors="pt",
-            add_special_tokens=True,
+            add_special_tokens=False,
         )
         labels = tgt.input_ids.clone()
         labels[tgt.attention_mask == 0] = -100

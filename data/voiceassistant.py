@@ -108,7 +108,11 @@ class SpeechSFTCollator:
 
     def __call__(self, batch):
         audios = [b["audio_array"] for b in batch]
-        targets = [b["target_text"] for b in batch]
+        # Append <end_of_turn> so the model learns to end its turn cleanly.
+        # The chat-template prefix in SpeechLM already supplies the single <bos>,
+        # so we tokenize the answer with add_special_tokens=False below to avoid
+        # a stray <bos> landing in the middle of the sequence.
+        targets = [b["target_text"] + "<end_of_turn>" for b in batch]
 
         # Whisper feature extractor: raw waveform -> log-mel (B, n_mels, 3000)
         feats = self.fx(
@@ -126,7 +130,7 @@ class SpeechSFTCollator:
             truncation=True,
             max_length=self.max_target_len,
             return_tensors="pt",
-            add_special_tokens=True,
+            add_special_tokens=False,
         )
         target_ids = tgt.input_ids
         target_mask = tgt.attention_mask

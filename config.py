@@ -33,7 +33,7 @@ TIER_PRESETS = {
     },
     "consumer": {
         # 3090, 4090, 24GB consumer card.
-        "gemma_model_id": "google/gemma-3-4b-pt",
+        "gemma_model_id": "google/gemma-3-4b-it",
         "load_in_4bit": True,
         "lora_r": 16,
         "lora_alpha": 32,
@@ -108,7 +108,7 @@ class GemmaConfig:
     """Gemma backbone. Reads soft tokens, thinks, returns hidden states.
     hidden_size is auto-detected from the loaded checkpoint at init time.
     Set to 0 here as a sentinel; the backbone will fill it in."""
-    model_id: str = "google/gemma-3-4b-pt"
+    model_id: str = "google/gemma-3-4b-it"
     load_in_4bit: bool = True
     use_lora: bool = True
     lora_r: int = 16

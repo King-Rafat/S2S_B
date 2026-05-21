@@ -30,6 +30,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from config import build_config
 from training.speech_lm import SpeechLM
 from data.librispeech_asr import LibriSpeechASRDataset, ASRAlignmentCollator
+from training.eval_utils import ASREvalCollator, evaluate_wer
 
 
 def main():
@@ -47,6 +48,12 @@ def main():
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--output_dir", default="./checkpoints/stage1")
     ap.add_argument("--num_workers", type=int, default=4)
+    ap.add_argument("--eval_every", type=int, default=2000,
+                    help="Run a WER eval on LibriSpeech test-clean every N steps. 0 disables it.")
+    ap.add_argument("--eval_samples", type=int, default=200,
+                    help="How many test-clean utterances to score during the in-loop eval. "
+                         "Kept small so eval does not dominate training time. The standalone "
+                         "training/eval_stage1.py scores the full split.")
     args = ap.parse_args()
 
     set_seed(args.seed)
@@ -101,6 +108,29 @@ def main():
         collate_fn=collator,
         pin_memory=True,
     )
+
+    # 2b. Eval data: LibriSpeech test-clean. This loader is deliberately NOT
+    # passed through accelerator.prepare, so it is not split across GPUs. We run
+    # the periodic WER eval on the main process only, which keeps it simple and
+    # avoids gathering decoded strings across processes.
+    eval_loader = None
+    if args.eval_every > 0:
+        eval_ds = LibriSpeechASRDataset(
+            config="clean",
+            split="test",                       # 'test' with the clean config is test-clean
+            max_audio_seconds=cfg.audio_encoder.max_audio_seconds,
+        )
+        eval_collator = ASREvalCollator(
+            whisper_feature_extractor=model.audio_encoder.feature_extractor,
+        )
+        eval_loader = DataLoader(
+            eval_ds,
+            batch_size=cfg.training.batch_size,
+            shuffle=False,
+            num_workers=args.num_workers,
+            collate_fn=eval_collator,
+            pin_memory=True,
+        )
 
     # 3. Optimizer. Different learning rates for Q-Former vs LoRA params.
     qformer_params = [p for n, p in model.named_parameters()
@@ -170,6 +200,27 @@ def main():
                     save_path = os.path.join(args.output_dir, f"step_{global_step}")
                     accelerator.save_state(save_path)
                     accelerator.print(f"Saved checkpoint to {save_path}")
+
+                # Periodic WER eval on LibriSpeech test-clean, main process only.
+                if (args.eval_every > 0 and global_step % args.eval_every == 0
+                        and accelerator.is_main_process):
+                    eval_model = accelerator.unwrap_model(model)
+                    max_b = math.ceil(args.eval_samples / cfg.training.batch_size)
+                    res = evaluate_wer(
+                        eval_model,
+                        eval_loader,
+                        device=accelerator.device,
+                        tokenizer=eval_model.tokenizer,
+                        max_batches=max_b,
+                    )
+                    accelerator.print(
+                        f"[eval] step {global_step}  "
+                        f"WER {res['wer'] * 100:.2f}%  "
+                        f"({res['num_utterances']} utts)"
+                    )
+                    # evaluate_wer restores the unwrapped model's mode; make sure
+                    # the (possibly DDP-wrapped) model is back in train mode too.
+                    model.train()
 
                 if global_step >= args.max_steps:
                     break
