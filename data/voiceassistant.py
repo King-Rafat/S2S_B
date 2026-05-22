@@ -98,10 +98,15 @@ class SpeechSFTCollator:
     """
 
     def __init__(self, whisper_feature_extractor, gemma_tokenizer,
-                 max_target_len: int = 512):
+                 max_target_len: int = 512,
+                 instruction: str = "Answer the question in the audio."):
         self.fx = whisper_feature_extractor
         self.tok = gemma_tokenizer
         self.max_target_len = max_target_len
+        # Task prompt placed after the audio. Stage 2 teaches answering, so
+        # every example carries the same "answer" instruction. SpeechLM embeds
+        # this into the user turn; keep it identical at train and eval time.
+        self.instruction = instruction
         # Make sure tokenizer has a pad token
         if self.tok.pad_token_id is None:
             self.tok.pad_token = self.tok.eos_token
@@ -144,4 +149,5 @@ class SpeechSFTCollator:
             "labels": labels,
             "target_mask": target_mask,
             "question_text": [b["question_text"] for b in batch],
+            "instruction": self.instruction,
         }

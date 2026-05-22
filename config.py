@@ -41,10 +41,10 @@ TIER_PRESETS = {
         "qformer_num_layers": 4,
         "batch_size": 2,
         "grad_accum_steps": 8,
-        "audio_encoder_id": "openai/whisper-medium",
+        "audio_encoder_id": "openai/whisper-large-v3",
         "freeze_audio_encoder": True,
         "freeze_gemma_base": True,
-        "max_audio_seconds": 15,
+        "max_audio_seconds": 30,
     },
     "single_a100": {
         # A100 40/80GB or H100.
@@ -199,25 +199,47 @@ def build_config(tier: str = "consumer") -> S2SConfig:
     if "small" in p["audio_encoder_id"]:
         cfg.audio_encoder.hidden_size = 768
         cfg.qformer.audio_feature_dim = 768
+        cfg.audio_encoder.n_mels = 80      # whisper small/medium use 80 mel bins
     elif "medium" in p["audio_encoder_id"]:
         cfg.audio_encoder.hidden_size = 1024
         cfg.qformer.audio_feature_dim = 1024
+        cfg.audio_encoder.n_mels = 80
     else:  # large-v3
         cfg.audio_encoder.hidden_size = 1280
         cfg.qformer.audio_feature_dim = 1280
+        cfg.audio_encoder.n_mels = 128     # whisper large-v3 uses 128 mel bins
 
     # Q-Former
     cfg.qformer.num_queries = p["qformer_num_queries"]
     cfg.qformer.num_layers = p["qformer_num_layers"]
 
-    # Gemma. We do NOT hardcode hidden_size here. The backbone reads
-    # model.config.hidden_size from the loaded checkpoint and we propagate
-    # that into qformer.output_dim and projector.input_dim before building those.
+    # Gemma. The TRUE hidden size is auto-detected at load time by GemmaBackbone
+    # (it reads model.config.hidden_size). But offline tools, namely test_shapes.py
+    # and s2s_duplex.BanglaS2SModel, build their dims straight from this config and
+    # never load the model. So we seed a best-guess hidden size here and keep
+    # qformer.output_dim and projector.input_dim locked to it. SpeechLM still
+    # overrides with the real value at runtime, so a wrong guess would only ever
+    # affect the offline shape checks, never the actual training.
     cfg.gemma.model_id = p["gemma_model_id"]
     cfg.gemma.load_in_4bit = p["load_in_4bit"]
     cfg.gemma.lora_r = p["lora_r"]
     cfg.gemma.lora_alpha = p["lora_alpha"]
     cfg.gemma.freeze_base = p["freeze_gemma_base"]
+
+    gemma_hidden_sizes = {
+        "gemma-3-1b": 1152,
+        "gemma-3-4b": 2560,
+        "gemma-3-12b": 3840,
+        "gemma-3-27b": 5376,
+    }
+    gemma_hidden = 2560  # safe fallback (gemma-3-4b)
+    for key, dim in gemma_hidden_sizes.items():
+        if key in p["gemma_model_id"]:
+            gemma_hidden = dim
+            break
+    cfg.gemma.hidden_size = gemma_hidden
+    cfg.qformer.output_dim = gemma_hidden     # soft tokens must match Gemma embed dim
+    cfg.projector.input_dim = gemma_hidden    # projector reads Gemma hidden states
 
     # Training
     cfg.training.batch_size = p["batch_size"]
@@ -234,10 +256,5 @@ if __name__ == "__main__":
         print(f"  Gemma: {cfg.gemma.model_id} (4bit={cfg.gemma.load_in_4bit})")
         print(f"  Audio: {cfg.audio_encoder.model_id}")
         print(f"  LoRA r={cfg.gemma.lora_r}, Q-Former queries={cfg.qformer.num_queries}")
-        print(f"  Effective batch: {cfg.training.batch_size * cfg.training.grad_accum_steps}")
-        cfg = build_config(tier)
-        print(f"--- {tier} ---")
-        print(f"  Gemma: {cfg.gemma.model_id} (4bit={cfg.gemma.load_in_4bit})")
-        print(f"  Audio: {cfg.audio_encoder.model_id}")
-        print(f"  LoRA r={cfg.gemma.lora_r}, Q-Former queries={cfg.qformer.num_queries}")
+        print(f"  Gemma hidden={cfg.gemma.hidden_size}, projector input={cfg.projector.input_dim}")
         print(f"  Effective batch: {cfg.training.batch_size * cfg.training.grad_accum_steps}")

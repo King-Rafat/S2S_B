@@ -8,7 +8,7 @@ transformers>=4.50.0
 accelerate>=0.34.0
 peft>=0.13.0
 bitsandbytes>=0.44.0
-datasets>=3.0.0
+datasets>=3.0.0,<4.0  # 4.x decodes audio via torchcodec+FFmpeg; 3.x uses soundfile (already installed)
 
 # Audio
 librosa>=0.10.0

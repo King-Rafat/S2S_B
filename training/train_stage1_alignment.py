@@ -134,7 +134,8 @@ def main():
 
     # 3. Optimizer. Different learning rates for Q-Former vs LoRA params.
     qformer_params = [p for n, p in model.named_parameters()
-                      if p.requires_grad and "qformer" in n or "speech_end" in n]
+                      if p.requires_grad and ("qformer" in n or "speech_end" in n
+                                              or "audio_start" in n or "audio_end" in n)]
     lora_params = [p for n, p in model.named_parameters()
                    if p.requires_grad and "lora" in n.lower()]
     optimizer = torch.optim.AdamW(
@@ -173,6 +174,7 @@ def main():
                     target_ids=batch["target_ids"],
                     target_mask=batch["target_mask"],
                     labels=batch["labels"],
+                    instruction=batch.get("instruction"),
                 )
                 loss = out["loss"]
                 accelerator.backward(loss)

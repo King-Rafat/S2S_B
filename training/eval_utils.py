@@ -70,10 +70,15 @@ class ASREvalCollator:
     Returns:
         input_features : (B, n_mels, T_mel) log-mel features for Whisper
         references     : list[str] ground-truth transcripts
+        instruction    : str task prompt, passed straight to model.generate
     """
 
-    def __init__(self, whisper_feature_extractor):
+    def __init__(self, whisper_feature_extractor,
+                 instruction: str = "Transcribe the audio."):
         self.fx = whisper_feature_extractor
+        # Task prompt fed to model.generate. Must match what the model was
+        # trained with, otherwise the instruction is just noise to it.
+        self.instruction = instruction
 
     def __call__(self, batch):
         audios = [b["audio_array"] for b in batch]
@@ -86,6 +91,7 @@ class ASREvalCollator:
         return {
             "input_features": feats.input_features,            # (B, n_mels, T_mel)
             "references": [b["target_text"] for b in batch],   # list[str]
+            "instruction": self.instruction,
         }
 
 
@@ -117,6 +123,11 @@ def evaluate_wer(
     was_training = model.training
     model.eval()
 
+    # The model mixes fp16 Whisper weights with bf16 Gemma weights, so generation
+    # must run under bf16 autocast (the same context accelerate uses for training)
+    # or the dtypes clash inside the Whisper conv layers.
+    device_type = torch.device(device).type
+
     all_refs, all_hyps = [], []
 
     for i, batch in enumerate(dataloader):
@@ -126,11 +137,13 @@ def evaluate_wer(
 
         # Speech in, text token IDs out. Greedy decoding (do_sample=False) so the
         # WER number is stable and repeatable between runs.
-        out_ids = model.generate(
-            input_features=input_features,                     # (B, n_mels, T_mel)
-            max_new_tokens=max_new_tokens,
-            do_sample=False,
-        )                                                      # (B, T_gen)
+        with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
+            out_ids = model.generate(
+                input_features=input_features,                 # (B, n_mels, T_mel)
+                max_new_tokens=max_new_tokens,
+                do_sample=False,
+                instruction=batch.get("instruction"),
+            )                                                  # (B, T_gen)
 
         # Generation was fed inputs_embeds, so out_ids holds ONLY the new tokens.
         hyps = tokenizer.batch_decode(out_ids, skip_special_tokens=True)

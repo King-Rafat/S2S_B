@@ -10,8 +10,8 @@ LibriSpeech test-clean is reached with config "clean" and split "test".
 Run:
     python training/eval_stage1.py --tier consumer --ckpt ./checkpoints/stage1/final
 
-Score only a quick subset (fast smoke test):
-    python training/eval_stage1.py --tier tiny --ckpt ./checkpoints/stage1/final --max_batches 20
+Score the untrained model as a baseline (omit --ckpt):
+    python training/eval_stage1.py --tier consumer --max_batches 20
 """
 import argparse
 import os
@@ -79,14 +79,17 @@ def place_aux_modules(model: SpeechLM, device: str) -> None:
     model.audio_encoder.to(device)
     model.qformer.to(device)
     model.speech_end.data = model.speech_end.data.to(device)
+    model.audio_start.data = model.audio_start.data.to(device)
+    model.audio_end.data = model.audio_end.data.to(device)
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tier", default="consumer",
                     choices=["tiny", "consumer", "single_a100", "cluster"])
-    ap.add_argument("--ckpt", required=True,
-                    help="Path to a Stage 1 checkpoint dir, e.g. ./checkpoints/stage1/final")
+    ap.add_argument("--ckpt", default=None,
+                    help="Path to a Stage 1 checkpoint dir, e.g. ./checkpoints/stage1/final. "
+                         "Omit it to score the untrained model as a pre-training baseline.")
     ap.add_argument("--split", default="test",
                     help="LibriSpeech split. 'test' with the clean config is test-clean.")
     ap.add_argument("--batch_size", type=int, default=4)
@@ -94,6 +97,10 @@ def main():
                     help="Cap the number of eval batches. Default: score the full split.")
     ap.add_argument("--max_new_tokens", type=int, default=256)
     ap.add_argument("--num_workers", type=int, default=4)
+    ap.add_argument("--instruction", default="Transcribe the audio.",
+                    help="Task prompt placed after the audio. Use the wording "
+                         "the model was trained with. Try 'Answer the question "
+                         "in the audio.' to test the assistant behaviour.")
     args = ap.parse_args()
 
     cfg = build_config(args.tier)
@@ -116,8 +123,13 @@ def main():
         use_lora=cfg.gemma.use_lora,
     )
 
-    # 2. Load the trained weights, then place the non-quantized modules.
-    load_checkpoint(model, args.ckpt)
+    # 2. Load the trained weights (or skip, to score the untrained baseline),
+    #    then place the non-quantized modules.
+    if args.ckpt:
+        load_checkpoint(model, args.ckpt)
+    else:
+        print("No --ckpt given: scoring the UNTRAINED model. Expect a very high "
+              "WER. This is your baseline before training.")
     place_aux_modules(model, device)
     model.eval()
 
@@ -129,6 +141,7 @@ def main():
     )
     collator = ASREvalCollator(
         whisper_feature_extractor=model.audio_encoder.feature_extractor,
+        instruction=args.instruction,
     )
     loader = DataLoader(
         ds,
@@ -140,7 +153,8 @@ def main():
     )
 
     # 4. Evaluate.
-    print(f"\nEvaluating '{args.ckpt}' on LibriSpeech {args.split} ...")
+    ckpt_label = args.ckpt if args.ckpt else "UNTRAINED model"
+    print(f"\nEvaluating {ckpt_label} on LibriSpeech {args.split} ...")
     result = evaluate_wer(
         model,
         loader,

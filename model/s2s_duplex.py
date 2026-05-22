@@ -2,13 +2,20 @@
 Top level Bangla Speech to Speech model.
 
 This stitches together:
-    audio in -> WhisperAudioEncoder -> QFormerBridge -> [+ optional text prompt embeds]
+    audio in -> WhisperAudioEncoder -> QFormerBridge -> Gemma -it chat envelope
              -> GemmaBackbone -> OutputProjector -> HeadlessVITS -> audio out
 
+The audio soft tokens are wrapped in the SAME chat-template envelope that
+SpeechLM trains with:
+    <bos><start_of_turn>user\\n [AUDIO] [INSTRUCTION] <end_of_turn>\\n<start_of_turn>model\\n
+so the Q-Former and LoRA weights see, at deployment, the exact input format
+they learned on. The optional instruction tells the model what to do with the
+audio, e.g. "Transcribe the audio." vs "Answer the question in the audio."
+
 Two modes:
-    - forward_train(audio, gt_spec, gt_lengths, text_prompt=None, ...):
+    - forward_train(audio, gt_spec, gt_lengths, instruction=None, ...):
         full pass for training. Returns the dict needed for VITS losses.
-    - generate(audio, text_prompt=None, ...):
+    - generate(audio, instruction=None, ...):
         inference. audio in, audio out.
 """
 from typing import Optional
@@ -93,48 +100,114 @@ class BanglaS2SModel(nn.Module):
             info = self.vits.load_pretrained(cfg.vits.pretrained_checkpoint)
             print(f"VITS warm start: missing={len(info['missing'])} unexpected={len(info['unexpected'])}")
 
+        # Chat-template markers for the Gemma -it checkpoint. SpeechLM trains the
+        # Q-Former and LoRA inside this exact envelope, so the deployed model has
+        # to reproduce it byte for byte. add_special_tokens=True puts the single
+        # <bos> at the very front; the suffix uses False so no stray <bos> lands
+        # in the middle of the sequence. persistent=False keeps these constants
+        # out of the saved state_dict.
+        tok = self.gemma.tokenizer
+        self.register_buffer(
+            "prefix_ids",
+            tok("<start_of_turn>user\n",
+                return_tensors="pt", add_special_tokens=True).input_ids,
+            persistent=False,
+        )
+        self.register_buffer(
+            "suffix_ids",
+            tok("<end_of_turn>\n<start_of_turn>model\n",
+                return_tensors="pt", add_special_tokens=False).input_ids,
+            persistent=False,
+        )
+
+        # Learned <audio_start> / <audio_end> markers that bracket the audio soft
+        # tokens, matching SpeechLM. They are trained inside SpeechLM and load
+        # into this model by name, so the deployed model brackets audio the same
+        # way the trained weights expect.
+        d_gemma = self.gemma.hidden_size
+        self.audio_start = nn.Parameter(torch.zeros(1, 1, d_gemma))
+        self.audio_end = nn.Parameter(torch.zeros(1, 1, d_gemma))
+        nn.init.normal_(self.audio_start, std=0.02)
+        nn.init.normal_(self.audio_end, std=0.02)
+
     def _build_inputs_embeds(
         self,
         audio: torch.Tensor,
-        text_prompt: Optional[str] = None,
+        instruction: Optional[str] = None,
     ):
-        """Make the sequence Gemma will eat: [audio soft tokens] + [optional text]."""
-        # Audio side
+        """Build the sequence Gemma reads, wrapped in the Gemma -it chat envelope:
+
+            <bos><start_of_turn>user\\n <audio_start> [AUDIO] <audio_end> [INSTRUCTION] <end_of_turn>\\n<start_of_turn>model\\n
+
+        This is the exact envelope SpeechLM trains with, so the Q-Former, LoRA,
+        and the <audio_start>/<audio_end> markers see the same input format at
+        deployment that they learned on.
+
+        returns: (inputs_embeds, attention_mask, audio_block_end) where
+                 audio_block_end is the sequence index just past the
+                 <audio_end> marker.
+        """
+        # Audio side: Whisper encoder then Q-Former bridge.
         with torch.set_grad_enabled(not self.cfg.audio_encoder.freeze):
             audio_features = self.audio_encoder(audio=audio)        # (B, T_a, D_a)
         soft_tokens = self.qformer(audio_features)                  # (B, Q, D_g)
+        B = soft_tokens.size(0)
+        device = soft_tokens.device
 
-        # Optional text prompt prepended/appended.
-        if text_prompt is not None:
-            text_embeds = self.gemma.embed_text(text_prompt, audio.device)
-            text_embeds = text_embeds.expand(soft_tokens.size(0), -1, -1)
-            inputs_embeds = torch.cat([soft_tokens, text_embeds], dim=1)
-        else:
-            inputs_embeds = soft_tokens
+        # Chat-template markers, embedded with Gemma's input embedding table.
+        emb = self.gemma.get_input_embeddings()
+        prefix = emb(self.prefix_ids.to(device)).expand(B, -1, -1)  # (B, P, D_g)
+        suffix = emb(self.suffix_ids.to(device)).expand(B, -1, -1)  # (B, S, D_g)
+        # Everything handed to torch.cat must share one dtype. The embedding
+        # table sets it; the Q-Former output and the fp32 marker parameters are
+        # cast to match.
+        cat_dtype = prefix.dtype
+        soft_tokens = soft_tokens.to(cat_dtype)                     # (B, Q, D_g)
+        a_start = self.audio_start.expand(B, -1, -1).to(cat_dtype)  # (B, 1, D_g)
+        a_end = self.audio_end.expand(B, -1, -1).to(cat_dtype)      # (B, 1, D_g)
+
+        parts = [prefix, a_start, soft_tokens, a_end]               # user marker, bracketed audio
+        if instruction:
+            # add_special_tokens=False so no stray <bos> lands mid-sequence; the
+            # leading newline keeps the instruction apart from the audio tokens.
+            instr_ids = self.gemma.tokenizer(
+                "\n" + instruction,
+                return_tensors="pt", add_special_tokens=False,
+            ).input_ids.to(device)
+            parts.append(emb(instr_ids).expand(B, -1, -1))          # (B, I, D_g)
+        parts.append(suffix)
+        inputs_embeds = torch.cat(parts, dim=1)                     # (B, P+2+Q+I+S, D_g)
+
+        # Index just past the audio block, i.e. past the <audio_end> marker:
+        # prefix length + <audio_start> + Q soft tokens + <audio_end>.
+        audio_block_end = prefix.size(1) + 1 + soft_tokens.size(1) + 1
 
         attention_mask = torch.ones(
             inputs_embeds.size(0), inputs_embeds.size(1),
             device=inputs_embeds.device, dtype=torch.long,
         )
-        return inputs_embeds, attention_mask, soft_tokens.size(1)
+        return inputs_embeds, attention_mask, audio_block_end
 
     def forward_train(
         self,
         audio: torch.Tensor,                # (B, T_audio_in) input speech
         gt_spec: torch.Tensor,              # (B, n_fft//2+1, T_spec) ground truth spectrogram
         gt_spec_lengths: torch.Tensor,      # (B,)
-        text_prompt: Optional[str] = None,
+        instruction: Optional[str] = None,
         speaker_ids: Optional[torch.Tensor] = None,
     ):
-        inputs_embeds, attn_mask, audio_token_count = self._build_inputs_embeds(
-            audio, text_prompt=text_prompt
+        inputs_embeds, attn_mask, audio_block_end = self._build_inputs_embeds(
+            audio, instruction=instruction
         )
         gemma_hidden = self.gemma(inputs_embeds=inputs_embeds, attention_mask=attn_mask)
 
-        # The 'response region' for VITS conditioning is everything after the audio
-        # tokens. If there is no text prompt, we use all positions.
-        if text_prompt is not None:
-            response_hidden = gemma_hidden[:, audio_token_count:, :]
+        # The 'response region' for VITS conditioning is everything after the
+        # audio block. With no instruction we fall back to all positions.
+        # NOTE: this conditions VITS on the hidden states of the prompt tokens,
+        # not on a generated answer. It is a pre-existing design choice worth
+        # revisiting; syncing the chat envelope did not change it.
+        if instruction:
+            response_hidden = gemma_hidden[:, audio_block_end:, :]
         else:
             response_hidden = gemma_hidden
 
@@ -151,19 +224,19 @@ class BanglaS2SModel(nn.Module):
     def generate(
         self,
         audio: torch.Tensor,
-        text_prompt: Optional[str] = None,
+        instruction: Optional[str] = None,
         speaker_ids: Optional[torch.Tensor] = None,
         noise_scale: float = 0.667,
         length_scale: float = 1.0,
     ) -> torch.Tensor:
         """audio in, audio out. returns (B, 1, T_audio_out)"""
-        inputs_embeds, attn_mask, audio_token_count = self._build_inputs_embeds(
-            audio, text_prompt=text_prompt
+        inputs_embeds, attn_mask, audio_block_end = self._build_inputs_embeds(
+            audio, instruction=instruction
         )
         gemma_hidden = self.gemma(inputs_embeds=inputs_embeds, attention_mask=attn_mask)
 
-        if text_prompt is not None:
-            response_hidden = gemma_hidden[:, audio_token_count:, :]
+        if instruction:
+            response_hidden = gemma_hidden[:, audio_block_end:, :]
         else:
             response_hidden = gemma_hidden
 

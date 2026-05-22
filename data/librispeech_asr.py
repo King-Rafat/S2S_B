@@ -81,10 +81,15 @@ class ASRAlignmentCollator:
     Kept as a separate class so it is obvious which stage you are in.
     """
     def __init__(self, whisper_feature_extractor, gemma_tokenizer,
-                 max_target_len: int = 256):
+                 max_target_len: int = 256,
+                 instruction: str = "Transcribe the audio."):
         self.fx = whisper_feature_extractor
         self.tok = gemma_tokenizer
         self.max_target_len = max_target_len
+        # Task prompt placed after the audio. Stage 1 is pure ASR, so every
+        # example carries the same "transcribe" instruction. SpeechLM embeds
+        # this into the user turn; keep it identical at train and eval time.
+        self.instruction = instruction
         if self.tok.pad_token_id is None:
             self.tok.pad_token = self.tok.eos_token
 
@@ -115,4 +120,5 @@ class ASRAlignmentCollator:
             "target_ids": tgt.input_ids,
             "labels": labels,
             "target_mask": tgt.attention_mask,
+            "instruction": self.instruction,
         }

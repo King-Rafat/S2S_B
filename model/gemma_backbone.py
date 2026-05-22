@@ -64,9 +64,15 @@ class GemmaBackbone(nn.Module):
         self.model = AutoModelForCausalLM.from_pretrained(model_id, **load_kwargs)
         self.tokenizer = AutoTokenizer.from_pretrained(model_id)
 
-        # Pull config off the loaded model so we never disagree with the checkpoint.
-        self.hidden_size = self.model.config.hidden_size
-        self.vocab_size = self.model.config.vocab_size
+        # Pull dims off the loaded checkpoint so we never disagree with it.
+        # Gemma 3's multimodal checkpoints (4B / 12B / 27B) nest the text-model
+        # settings inside config.text_config; the text-only 1B keeps them at the
+        # top level. getattr falls back to the config itself when there is no
+        # nested text_config, so this handles both layouts.
+        model_cfg = self.model.config
+        text_cfg = getattr(model_cfg, "text_config", model_cfg)
+        self.hidden_size = text_cfg.hidden_size
+        self.vocab_size = text_cfg.vocab_size
 
         # Freeze base. LoRA will reintroduce trainable params on top.
         if freeze_base:
