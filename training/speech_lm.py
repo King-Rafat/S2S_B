@@ -181,8 +181,8 @@ class SpeechLM(nn.Module):
         # They are stored as fp32 parameters for stable optimization, so cast them
         # to the audio tokens' dtype (bf16 under autocast) before concatenation;
         # every tensor handed to torch.cat must share one dtype.
-        a_start = self.audio_start.expand(B, -1, -1).to(soft.dtype)   # (B, 1, D_gemma)
-        a_end = self.audio_end.expand(B, -1, -1).to(soft.dtype)       # (B, 1, D_gemma)
+        a_start = self.audio_start.expand(B, -1, -1).to(soft.device, soft.dtype)   # (B, 1, D_gemma)
+        a_end = self.audio_end.expand(B, -1, -1).to(soft.device, soft.dtype)       # (B, 1, D_gemma)
         if self.use_chat_template:
             # The marker IDs are tiny constants; move them to the audio's device.
             prefix_ids = self.prefix_ids.to(soft.device)        # (1, P)
