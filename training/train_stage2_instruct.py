@@ -28,7 +28,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from config import build_config
 from training.speech_lm import SpeechLM
-from data.voiceassistant import VoiceAssistantDataset, SpeechSFTCollator
+from data.voiceassistant import (
+    VoiceAssistantDataset, SpeechSFTCollator, SpeechSFTEvalCollator,
+)
+from training.eval_utils import evaluate_stage2
 
 
 def main():
@@ -47,6 +50,29 @@ def main():
     ap.add_argument("--output_dir", default="./checkpoints/stage2")
     ap.add_argument("--num_workers", type=int, default=4)
     ap.add_argument("--max_target_len", type=int, default=512)
+    ap.add_argument("--eval_every", type=int, default=0,
+                    help="Eval cadence. 0 (the default) runs an eval at EVERY "
+                         "checkpoint save, i.e. every --save_every steps. A "
+                         "positive N runs the eval every N steps instead. A "
+                         "negative value disables the in-loop eval entirely.")
+    ap.add_argument("--eval_size", type=int, default=1000,
+                    help="How many examples to hold out from the train split for "
+                         "evaluation. Taken from the tail of the split and never "
+                         "used for training.")
+    ap.add_argument("--eval_loss_samples", type=int, default=256,
+                    help="How many held-out utterances to score for the "
+                         "validation loss each eval.")
+    ap.add_argument("--eval_gen_samples", type=int, default=64,
+                    help="How many held-out utterances to generate answers for "
+                         "(ROUGE-L / BLEU, and the WER probe). Kept small: "
+                         "generation is much slower than the loss pass.")
+    ap.add_argument("--eval_wer_probe", action=argparse.BooleanOptionalAction,
+                    default=True,
+                    help="Run a WER probe each eval (ON by default): ask the model "
+                         "to transcribe the held-out questions and print WER "
+                         "against the gold transcripts. Catches speech-"
+                         "understanding regressions caused by instruction tuning. "
+                         "Pass --no-eval-wer-probe to skip it.")
     args = ap.parse_args()
 
     set_seed(args.seed)
@@ -72,9 +98,20 @@ def main():
         use_lora=cfg.gemma.use_lora,
     )
 
-    # 2. Data: VoiceAssistant-400K
+    # Eval cadence. The default (--eval_every 0) ties the eval to the checkpoint
+    # cadence: every time a checkpoint is written, we score it. A positive
+    # --eval_every overrides that with its own step interval; a negative value
+    # turns the in-loop eval off.
+    eval_interval = args.save_every if args.eval_every == 0 else args.eval_every
+    eval_enabled = args.eval_every >= 0 and eval_interval > 0
+
+    # 2. Data: VoiceAssistant-400K. VoiceAssistant-400K ships only a 'train'
+    # split, so we carve a held-out eval set off its tail with HF slice syntax.
+    # Those examples are removed from the training split, so we never score on
+    # data the model trained on.
+    train_split = f"train[:-{args.eval_size}]" if eval_enabled else "train"
     ds = VoiceAssistantDataset(
-        split="train",
+        split=train_split,
         sample_rate=cfg.audio_encoder.sample_rate,
         max_audio_seconds=cfg.audio_encoder.max_audio_seconds,
     )
@@ -91,6 +128,33 @@ def main():
         collate_fn=collator,
         pin_memory=True,
     )
+
+    # 2b. Held-out eval data. Like Stage 1, this loader is deliberately NOT
+    # passed through accelerator.prepare: the eval runs on the main process
+    # only, which keeps it simple and avoids gathering decoded strings across
+    # GPUs. SpeechSFTEvalCollator keeps the raw answer/question text so we can
+    # score ROUGE-L / BLEU / WER on plain strings.
+    eval_loader = None
+    if eval_enabled:
+        eval_ds = VoiceAssistantDataset(
+            split=f"train[-{args.eval_size}:]",
+            sample_rate=cfg.audio_encoder.sample_rate,
+            max_audio_seconds=cfg.audio_encoder.max_audio_seconds,
+        )
+        eval_collator = SpeechSFTEvalCollator(
+            whisper_feature_extractor=model.audio_encoder.feature_extractor,
+            gemma_tokenizer=model.tokenizer,
+            max_target_len=args.max_target_len,
+            instruction=collator.instruction,   # match the training prompt
+        )
+        eval_loader = DataLoader(
+            eval_ds,
+            batch_size=cfg.training.batch_size,
+            shuffle=False,
+            num_workers=args.num_workers,
+            collate_fn=eval_collator,
+            pin_memory=True,
+        )
 
     # 3. Optimizer (split learning rates)
     qformer_params = [p for n, p in model.named_parameters()
@@ -123,6 +187,42 @@ def main():
 
     # 5. Train
     os.makedirs(args.output_dir, exist_ok=True)
+
+    def run_stage2_eval(step):
+        """Held-out eval, main process only.
+
+        Scores three things and prints them on one line:
+          val_loss : teacher-forced cross-entropy on the held-out QA slice
+          ROUGE-L  : longest-common-subsequence overlap of generated vs gold answer
+          BLEU     : n-gram precision (needs sacrebleu; shown as n/a otherwise)
+          WER      : optional speech-understanding probe (transcribe the question)
+
+        Then it puts the (possibly DDP-wrapped) model back into train mode.
+        """
+        eval_model = accelerator.unwrap_model(model)
+        res = evaluate_stage2(
+            eval_model,
+            eval_loader,
+            device=accelerator.device,
+            tokenizer=eval_model.tokenizer,
+            max_loss_batches=math.ceil(args.eval_loss_samples / cfg.training.batch_size),
+            max_gen_batches=math.ceil(args.eval_gen_samples / cfg.training.batch_size),
+            answer_instruction=collator.instruction,
+            transcribe_instruction=(
+                "Transcribe the audio." if args.eval_wer_probe else None
+            ),
+        )
+        bleu_str = (f"{res['bleu']:.2f}" if res["bleu"] is not None
+                    else "n/a (pip install sacrebleu)")
+        wer_str = (f"  WER {res['wer'] * 100:.2f}%"
+                   if res["wer"] is not None else "")
+        accelerator.print(
+            f"[eval] step {step}  val_loss {res['loss']:.4f}  "
+            f"ROUGE-L {res['rougeL'] * 100:.2f}  BLEU {bleu_str}{wer_str}  "
+            f"(loss {res['num_loss_utts']} utts, gen {res['num_gen_utts']} utts)"
+        )
+        model.train()
+
     global_step = 0
     t0 = time.time()
     model.train()
@@ -159,6 +259,14 @@ def main():
                     save_path = os.path.join(args.output_dir, f"step_{global_step}")
                     accelerator.save_state(save_path)
                     accelerator.print(f"Saved {save_path}")
+
+                # Held-out eval, main process only. With the default
+                # --eval_every 0, eval_interval == save_every, so this fires on
+                # exactly the steps a checkpoint was just written above.
+                if (eval_enabled and global_step % eval_interval == 0
+                        and accelerator.is_main_process):
+                    run_stage2_eval(global_step)
+
                 if global_step >= args.max_steps:
                     break
 
@@ -166,6 +274,10 @@ def main():
         final = os.path.join(args.output_dir, "final")
         accelerator.save_state(final)
         accelerator.print(f"Training done. Final checkpoint at {final}")
+        # Score the final checkpoint too, unless the loop already evaluated on
+        # this exact step (avoids running the same eval twice in a row).
+        if eval_enabled and global_step % eval_interval != 0:
+            run_stage2_eval(global_step)
 
 
 if __name__ == "__main__":

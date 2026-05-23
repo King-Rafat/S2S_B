@@ -159,3 +159,213 @@ def evaluate_wer(
         model.train()
 
     return {"wer": wer, "num_utterances": len(all_refs), "samples": samples}
+
+
+# ===========================================================================
+# Stage 2 evaluation.
+#
+# In Stage 2 the model ANSWERS a spoken question instead of transcribing it.
+# Answers are free-form text, so WER / exact-match is the wrong tool: two good
+# answers can share almost no words. We score Stage 2 with three complementary
+# numbers, each looking at a different failure mode:
+#
+#   val loss : teacher-forced cross-entropy on a held-out QA slice. Same units
+#              as the training loss, so it is the cleanest overfitting signal.
+#              If train loss keeps dropping while val loss climbs, you are
+#              memorizing the training set. Lower is better.
+#
+#   ROUGE-L  : longest-common-subsequence overlap between the generated answer
+#              and the reference answer. Rewards getting the right words in
+#              roughly the right order without demanding an exact copy. This is
+#              the standard cheap proxy for "is the answer on topic". 0..1.
+#
+#   BLEU     : n-gram precision of the generated answer against the reference.
+#              Stricter about exact phrasing than ROUGE-L. Optional, needs
+#              `pip install sacrebleu`; if missing we just skip it. 0..100.
+#
+# Optional WER probe: re-uses the Stage 1 logic to check the model can still
+# transcribe a question. A spike here means instruction tuning damaged the
+# Q-Former's speech understanding (catastrophic forgetting).
+# ===========================================================================
+
+try:
+    import sacrebleu
+    SACREBLEU_AVAILABLE = True
+except ImportError:
+    SACREBLEU_AVAILABLE = False
+
+
+def _lcs_length(a, b) -> int:
+    """Length of the longest common subsequence of token lists `a` and `b`.
+
+    Plain dynamic programming with a single rolling row, so memory is O(len(b))
+    instead of O(len(a) * len(b)). This is the core of the ROUGE-L score.
+    """
+    n, m = len(a), len(b)
+    if n == 0 or m == 0:
+        return 0
+    dp = [0] * (m + 1)
+    for i in range(1, n + 1):
+        prev = 0                       # dp[i-1][j-1] from the previous row
+        for j in range(1, m + 1):
+            tmp = dp[j]                # save dp[i-1][j] before we overwrite it
+            if a[i - 1] == b[j - 1]:
+                dp[j] = prev + 1
+            else:
+                dp[j] = max(dp[j], dp[j - 1])
+            prev = tmp
+    return dp[m]
+
+
+def rouge_l(references, hypotheses) -> float:
+    """Average ROUGE-L F1 over a list of (reference, hypothesis) string pairs.
+
+    For each pair: LCS / len(hypothesis) is precision, LCS / len(reference) is
+    recall, and we report the F1 (harmonic mean). Strings should already be
+    normalized. Returns one float in 0..1; higher is better.
+    """
+    f_scores = []
+    for ref, hyp in zip(references, hypotheses):
+        ref_t, hyp_t = ref.split(), hyp.split()
+        if not ref_t or not hyp_t:
+            f_scores.append(0.0)
+            continue
+        lcs = _lcs_length(ref_t, hyp_t)
+        if lcs == 0:
+            f_scores.append(0.0)
+            continue
+        prec = lcs / len(hyp_t)
+        rec = lcs / len(ref_t)
+        f_scores.append(2 * prec * rec / (prec + rec))
+    return sum(f_scores) / len(f_scores) if f_scores else 0.0
+
+
+def corpus_bleu(references, hypotheses):
+    """Corpus BLEU via sacrebleu. Returns a 0..100 score, or None if sacrebleu
+    is not installed (it is an optional dependency, like jiwer)."""
+    if not SACREBLEU_AVAILABLE:
+        return None
+    if not references:
+        return float("nan")
+    # sacrebleu wants hypotheses as a flat list and references as a list of
+    # reference-streams; we have a single reference per hypothesis.
+    return sacrebleu.corpus_bleu(hypotheses, [references]).score
+
+
+@torch.no_grad()
+def evaluate_stage2(
+    model,
+    dataloader,
+    device,
+    tokenizer,
+    max_loss_batches=None,
+    max_gen_batches=None,
+    max_new_tokens=256,
+    answer_instruction="Answer the question in the audio.",
+    transcribe_instruction=None,
+    num_samples_to_log=4,
+):
+    """Evaluate a Stage 2 (speech instruction-tuned) model.
+
+    The dataloader must yield batches shaped by SpeechSFTEvalCollator:
+        input_features      : (B, n_mels, T_mel)
+        target_ids          : (B, T_tgt)  gold answer token IDs
+        target_mask         : (B, T_tgt)
+        labels              : (B, T_tgt)  target_ids with -100 in padding
+        answer_references   : list[str]   gold answers, raw text
+        question_references : list[str]   gold question transcripts, raw text
+        instruction         : str         the training-time answer prompt
+
+    Args:
+        max_loss_batches : cap on batches for the teacher-forced loss pass.
+        max_gen_batches  : cap on batches for the (slower) generation passes.
+        answer_instruction    : prompt used when generating answers. Pass the
+                                same wording the model was trained with.
+        transcribe_instruction: if given, also run a WER probe with this prompt.
+                                Pass None to skip the probe.
+
+    Returns dict:
+        {"loss", "rougeL", "bleu", "wer", "num_loss_utts", "num_gen_utts",
+         "answer_samples", "asr_samples"}
+    """
+    was_training = model.training
+    model.eval()
+    device_type = torch.device(device).type
+
+    # --- 1. Held-out teacher-forced loss -----------------------------------
+    # Same forward pass as training (labels in, cross-entropy out), just with no
+    # gradients. Comparable apples-to-apples with the training loss curve.
+    total_loss, n_loss_batches, n_loss_utts = 0.0, 0, 0
+    for i, batch in enumerate(dataloader):
+        if max_loss_batches is not None and i >= max_loss_batches:
+            break
+        with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
+            out = model(
+                input_features=batch["input_features"].to(device),
+                target_ids=batch["target_ids"].to(device),
+                target_mask=batch["target_mask"].to(device),
+                labels=batch["labels"].to(device),
+                instruction=batch.get("instruction"),
+            )
+        total_loss += float(out["loss"])
+        n_loss_batches += 1
+        n_loss_utts += batch["input_features"].size(0)
+    val_loss = total_loss / max(1, n_loss_batches)
+
+    # --- 2. Answer-quality generation metrics ------------------------------
+    # Greedy-decode an answer for each held-out question, then score it against
+    # the gold answer with ROUGE-L and (optionally) BLEU.
+    ans_refs, ans_hyps = [], []
+    for i, batch in enumerate(dataloader):
+        if max_gen_batches is not None and i >= max_gen_batches:
+            break
+        with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
+            out_ids = model.generate(
+                input_features=batch["input_features"].to(device),
+                max_new_tokens=max_new_tokens,
+                do_sample=False,
+                instruction=answer_instruction,
+            )
+        hyps = tokenizer.batch_decode(out_ids, skip_special_tokens=True)
+        for ref, hyp in zip(batch["answer_references"], hyps):
+            ans_refs.append(normalize_text(ref))
+            ans_hyps.append(normalize_text(hyp))
+    rl = rouge_l(ans_refs, ans_hyps) if ans_refs else float("nan")
+    bleu = corpus_bleu(ans_refs, ans_hyps) if ans_refs else None
+    answer_samples = list(zip(ans_refs, ans_hyps))[:num_samples_to_log]
+
+    # --- 3. Optional WER probe (speech-understanding regression check) -----
+    wer = None
+    asr_samples = []
+    if transcribe_instruction is not None:
+        asr_refs, asr_hyps = [], []
+        for i, batch in enumerate(dataloader):
+            if max_gen_batches is not None and i >= max_gen_batches:
+                break
+            with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
+                out_ids = model.generate(
+                    input_features=batch["input_features"].to(device),
+                    max_new_tokens=max_new_tokens,
+                    do_sample=False,
+                    instruction=transcribe_instruction,
+                )
+            hyps = tokenizer.batch_decode(out_ids, skip_special_tokens=True)
+            for ref, hyp in zip(batch["question_references"], hyps):
+                asr_refs.append(normalize_text(ref))
+                asr_hyps.append(normalize_text(hyp))
+        wer = compute_wer(asr_refs, asr_hyps) if asr_refs else float("nan")
+        asr_samples = list(zip(asr_refs, asr_hyps))[:num_samples_to_log]
+
+    if was_training:
+        model.train()
+
+    return {
+        "loss": val_loss,
+        "rougeL": rl,
+        "bleu": bleu,
+        "wer": wer,
+        "num_loss_utts": n_loss_utts,
+        "num_gen_utts": len(ans_refs),
+        "answer_samples": answer_samples,
+        "asr_samples": asr_samples,
+    }

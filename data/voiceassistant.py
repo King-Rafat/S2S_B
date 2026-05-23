@@ -151,3 +151,68 @@ class SpeechSFTCollator:
             "question_text": [b["question_text"] for b in batch],
             "instruction": self.instruction,
         }
+
+
+class SpeechSFTEvalCollator:
+    """Collates a held-out batch for Stage 2 evaluation.
+
+    This is the eval-time twin of SpeechSFTCollator. It builds everything
+    training.eval_utils.evaluate_stage2 needs in a single batch:
+
+      - the loss tensors (target_ids / target_mask / labels), so the held-out
+        teacher-forced validation loss can be computed exactly like training;
+      - answer_references   : the gold answer strings, kept RAW (un-tokenized)
+                              because ROUGE-L / BLEU score plain text;
+      - question_references : the gold question transcripts, kept raw, used by
+                              the optional WER probe.
+
+    Keeping the raw strings is the whole reason this is a separate class: the
+    training collator throws the answer text away once it is tokenized, but for
+    generation metrics we have to compare against the original words.
+    """
+
+    def __init__(self, whisper_feature_extractor, gemma_tokenizer,
+                 max_target_len: int = 512,
+                 instruction: str = "Answer the question in the audio."):
+        self.fx = whisper_feature_extractor
+        self.tok = gemma_tokenizer
+        self.max_target_len = max_target_len
+        # Keep this identical to the SpeechSFTCollator instruction used in
+        # training, otherwise the held-out loss is measured under a prompt the
+        # model never saw.
+        self.instruction = instruction
+        if self.tok.pad_token_id is None:
+            self.tok.pad_token = self.tok.eos_token
+
+    def __call__(self, batch):
+        audios = [b["audio_array"] for b in batch]
+        # Append <end_of_turn> exactly as the training collator does, so the
+        # teacher-forced loss is comparable to the training loss curve.
+        targets = [b["target_text"] + "<end_of_turn>" for b in batch]
+
+        feats = self.fx(
+            audios,
+            sampling_rate=16000,
+            return_tensors="pt",
+            return_attention_mask=False,
+        )
+        tgt = self.tok(
+            targets,
+            padding=True,
+            truncation=True,
+            max_length=self.max_target_len,
+            return_tensors="pt",
+            add_special_tokens=False,
+        )
+        labels = tgt.input_ids.clone()
+        labels[tgt.attention_mask == 0] = -100
+
+        return {
+            "input_features": feats.input_features,        # (B, n_mels, T_mel)
+            "target_ids": tgt.input_ids,                   # (B, T_tgt)
+            "labels": labels,                              # (B, T_tgt)
+            "target_mask": tgt.attention_mask,             # (B, T_tgt)
+            "answer_references": [b["target_text"] for b in batch],     # list[str]
+            "question_references": [b["question_text"] for b in batch], # list[str]
+            "instruction": self.instruction,
+        }

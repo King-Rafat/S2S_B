@@ -48,8 +48,12 @@ def main():
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--output_dir", default="./checkpoints/stage1")
     ap.add_argument("--num_workers", type=int, default=4)
-    ap.add_argument("--eval_every", type=int, default=2000,
-                    help="Run a WER eval on LibriSpeech test-clean every N steps. 0 disables it.")
+    ap.add_argument("--eval_every", type=int, default=0,
+                    help="WER eval cadence on LibriSpeech test-clean. 0 (the default) "
+                         "runs a WER eval at EVERY checkpoint save, i.e. every "
+                         "--save_every steps. A positive N runs the eval every N "
+                         "steps instead, decoupled from saving. A negative value "
+                         "disables the in-loop eval entirely.")
     ap.add_argument("--eval_samples", type=int, default=200,
                     help="How many test-clean utterances to score during the in-loop eval. "
                          "Kept small so eval does not dominate training time. The standalone "
@@ -113,8 +117,15 @@ def main():
     # passed through accelerator.prepare, so it is not split across GPUs. We run
     # the periodic WER eval on the main process only, which keeps it simple and
     # avoids gathering decoded strings across processes.
+    #
+    # Eval cadence. The default (--eval_every 0) ties the WER eval to the
+    # checkpoint cadence: every time a checkpoint is written, we score it. A
+    # positive --eval_every overrides that with its own step interval; a
+    # negative value turns the in-loop eval off.
+    eval_interval = args.save_every if args.eval_every == 0 else args.eval_every
+    eval_enabled = args.eval_every >= 0 and eval_interval > 0
     eval_loader = None
-    if args.eval_every > 0:
+    if eval_enabled:
         eval_ds = LibriSpeechASRDataset(
             config="clean",
             split="test",                       # 'test' with the clean config is test-clean
@@ -163,6 +174,32 @@ def main():
 
     # 6. Train loop
     os.makedirs(args.output_dir, exist_ok=True)
+
+    def run_wer_eval(step):
+        """Score WER on LibriSpeech test-clean. Main process only.
+
+        Unwraps the (possibly DDP-wrapped) model, runs evaluate_wer on a small
+        slice of test-clean, prints the number, and puts the model back into
+        train mode. Called right after every checkpoint save.
+        """
+        eval_model = accelerator.unwrap_model(model)
+        max_b = math.ceil(args.eval_samples / cfg.training.batch_size)
+        res = evaluate_wer(
+            eval_model,
+            eval_loader,
+            device=accelerator.device,
+            tokenizer=eval_model.tokenizer,
+            max_batches=max_b,
+        )
+        accelerator.print(
+            f"[eval] step {step}  "
+            f"WER {res['wer'] * 100:.2f}%  "
+            f"({res['num_utterances']} utts)"
+        )
+        # evaluate_wer restores the unwrapped model's mode; make sure the
+        # (possibly DDP-wrapped) model is back in train mode too.
+        model.train()
+
     global_step = 0
     t0 = time.time()
     model.train()
@@ -203,26 +240,12 @@ def main():
                     accelerator.save_state(save_path)
                     accelerator.print(f"Saved checkpoint to {save_path}")
 
-                # Periodic WER eval on LibriSpeech test-clean, main process only.
-                if (args.eval_every > 0 and global_step % args.eval_every == 0
+                # WER eval on LibriSpeech test-clean, main process only. With the
+                # default --eval_every 0, eval_interval == save_every, so this
+                # fires on exactly the steps a checkpoint was just written above.
+                if (eval_enabled and global_step % eval_interval == 0
                         and accelerator.is_main_process):
-                    eval_model = accelerator.unwrap_model(model)
-                    max_b = math.ceil(args.eval_samples / cfg.training.batch_size)
-                    res = evaluate_wer(
-                        eval_model,
-                        eval_loader,
-                        device=accelerator.device,
-                        tokenizer=eval_model.tokenizer,
-                        max_batches=max_b,
-                    )
-                    accelerator.print(
-                        f"[eval] step {global_step}  "
-                        f"WER {res['wer'] * 100:.2f}%  "
-                        f"({res['num_utterances']} utts)"
-                    )
-                    # evaluate_wer restores the unwrapped model's mode; make sure
-                    # the (possibly DDP-wrapped) model is back in train mode too.
-                    model.train()
+                    run_wer_eval(global_step)
 
                 if global_step >= args.max_steps:
                     break
@@ -231,6 +254,10 @@ def main():
         final = os.path.join(args.output_dir, "final")
         accelerator.save_state(final)
         accelerator.print(f"Training done. Final checkpoint at {final}")
+        # Score the final checkpoint too, unless the loop already evaluated on
+        # this exact step (avoids running the same eval twice in a row).
+        if eval_enabled and global_step % eval_interval != 0:
+            run_wer_eval(global_step)
 
 
 if __name__ == "__main__":
